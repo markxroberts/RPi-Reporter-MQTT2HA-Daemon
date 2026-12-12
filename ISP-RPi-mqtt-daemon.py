@@ -34,7 +34,7 @@ try:
 except ImportError:
     apt_available = False
 
-script_version = "1.9.x"
+script_version = "1.9.0"
 script_name = 'ISP-RPi-mqtt-daemon.py'
 script_info = '{} v{}'.format(script_name, script_version)
 project_name = 'RPi Reporter MQTT2HA Daemon'
@@ -151,14 +151,43 @@ print_line(
     '* init mqtt_client_connected=[{}]'.format(mqtt_client_connected), debug=True)
 mqtt_client_should_attempt_reconnect = True
 
+# MQTT recovery thresholds. The service uses systemd Restart=always.
+K_MQTT_DISCONNECT_RESTART_SECONDS = 90
+K_MQTT_PUBLISH_ACK_TIMEOUT_SECONDS = 10
+K_MQTT_PUBLISH_FAILURES_BEFORE_RESTART = 2
+mqtt_disconnect_generation = 0
+mqtt_publish_consecutive_failures = 0
+mqtt_shutdown_requested = False
+
+
+def mqttDisconnectWatchdog(generation):
+    sleep(K_MQTT_DISCONNECT_RESTART_SECONDS)
+    if (not mqtt_shutdown_requested and
+            not mqtt_client_connected and
+            generation == mqtt_disconnect_generation):
+        print_line(
+            '* MQTT still disconnected after {} seconds; restarting reporter'.format(
+                K_MQTT_DISCONNECT_RESTART_SECONDS),
+            error=True, sd_notify=True)
+        os._exit(1)
+
+
+
 
 def on_connect(client, userdata, flags, rc):
     global mqtt_client_connected
+    global mqtt_disconnect_generation
+    global mqtt_publish_consecutive_failures
     if rc == 0:
         print_line('* MQTT connection established', console=True, sd_notify=True)
         print_line('')  # blank line?!
         # _thread.start_new_thread(afterMQTTConnect, ())
         mqtt_client_connected = True
+        mqtt_disconnect_generation += 1
+        mqtt_publish_consecutive_failures = 0
+        # Publish retained online availability after initial connect or reconnect.
+        client.publish(lwt_sensor_topic, payload=lwt_online_val, qos=1, retain=True)
+        client.publish(lwt_command_topic, payload=lwt_online_val, qos=1, retain=True)
         print_line('on_connect() mqtt_client_connected=[{}]'.format(
             mqtt_client_connected), debug=True)
 
@@ -186,11 +215,19 @@ def on_connect(client, userdata, flags, rc):
 
 def on_disconnect(client, userdata, mid):
     global mqtt_client_connected
+    global mqtt_disconnect_generation
     mqtt_client_connected = False
+    mqtt_disconnect_generation += 1
+    generation = mqtt_disconnect_generation
     print_line('* MQTT connection lost', console=True, sd_notify=True)
     print_line('on_disconnect() mqtt_client_connected=[{}]'.format(
         mqtt_client_connected), debug=True)
-    pass
+    if not mqtt_shutdown_requested:
+        threading.Thread(
+            target=mqttDisconnectWatchdog,
+            args=(generation,),
+            daemon=True,
+        ).start()
 
 
 def on_publish(client, userdata, mid):
@@ -1262,14 +1299,14 @@ K_ALIVE_TIMOUT_IN_SECONDS = 60
 
 def publishAliveStatus():
     print_line('- SEND: yes, still alive -', debug=True)
-    mqtt_client.publish(lwt_sensor_topic, payload=lwt_online_val, retain=False)
-    mqtt_client.publish(lwt_command_topic, payload=lwt_online_val, retain=False)
+    mqtt_client.publish(lwt_sensor_topic, payload=lwt_online_val, qos=1, retain=True)
+    mqtt_client.publish(lwt_command_topic, payload=lwt_online_val, qos=1, retain=True)
 
 
 def publishShuttingDownStatus():
     print_line('- SEND: shutting down -', debug=True)
-    mqtt_client.publish(lwt_sensor_topic, payload=lwt_offline_val, retain=False)
-    mqtt_client.publish(lwt_command_topic, payload=lwt_offline_val, retain=False)
+    mqtt_client.publish(lwt_sensor_topic, payload=lwt_offline_val, qos=1, retain=True)
+    mqtt_client.publish(lwt_command_topic, payload=lwt_offline_val, qos=1, retain=True)
 
 
 def aliveTimeoutHandler():
@@ -1332,8 +1369,8 @@ mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_publish = on_publish
 mqtt_client.on_message = on_message
 
-mqtt_client.will_set(lwt_sensor_topic, payload=lwt_offline_val, retain=True)
-mqtt_client.will_set(lwt_command_topic, payload=lwt_offline_val, retain=True)
+mqtt_client.will_set(lwt_sensor_topic, payload=lwt_offline_val, qos=1, retain=True)
+mqtt_client.will_set(lwt_command_topic, payload=lwt_offline_val, qos=1, retain=True)
 
 if config['MQTT'].getboolean('tls', False):
     # According to the docs, setting PROTOCOL_SSLv23 "Selects the highest protocol version
@@ -1365,8 +1402,6 @@ except:
                error=True, sd_notify=True)
     sys.exit(1)
 else:
-    mqtt_client.publish(lwt_sensor_topic, payload=lwt_online_val, retain=False)
-    mqtt_client.publish(lwt_command_topic, payload=lwt_online_val, retain=False)
     mqtt_client.loop_start()
 
     while mqtt_client_connected == False:  # wait in loop
@@ -1823,11 +1858,42 @@ def getCPUDictionary():
 
 
 def publishMonitorData(latestData, topic):
-    print_line('Publishing to MQTT topic "{}, Data:{}"'.format(
-        topic, json.dumps(latestData)))
-    mqtt_client.publish('{}'.format(topic), json.dumps(
-        latestData), 1, retain=False)
-    sleep(0.5)  # some slack for the publish roundtrip and callback function
+    global mqtt_publish_consecutive_failures
+    payload = json.dumps(latestData)
+    print_line('Publishing to MQTT topic "{}, Data:{}"'.format(topic, payload))
+    try:
+        publish_info = mqtt_client.publish(
+            topic, payload, qos=1, retain=True)
+        if publish_info.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise RuntimeError('publish returned rc={}'.format(publish_info.rc))
+        publish_info.wait_for_publish(
+            timeout=K_MQTT_PUBLISH_ACK_TIMEOUT_SECONDS)
+        if not publish_info.is_published():
+            raise TimeoutError(
+                'no QoS 1 PUBACK within {} seconds'.format(
+                    K_MQTT_PUBLISH_ACK_TIMEOUT_SECONDS))
+    except Exception as err:
+        mqtt_publish_consecutive_failures += 1
+        print_line(
+            '* Telemetry publish not acknowledged by MQTT broker '
+            '(failure {}/{}): {}'.format(
+                mqtt_publish_consecutive_failures,
+                K_MQTT_PUBLISH_FAILURES_BEFORE_RESTART,
+                err),
+            error=True, sd_notify=True)
+        if mqtt_publish_consecutive_failures >= K_MQTT_PUBLISH_FAILURES_BEFORE_RESTART:
+            print_line(
+                '* Repeated MQTT PUBACK failures; restarting reporter',
+                error=True, sd_notify=True)
+            os._exit(1)
+        return
+
+    mqtt_publish_consecutive_failures = 0
+    print_line(
+        '* Telemetry publish acknowledged by MQTT broker (mid={})'.format(
+            publish_info.mid),
+        console=True, sd_notify=True)
+    sleep(0.5)  # brief pause after confirmed publish
 
 
 def update_values():
@@ -1904,6 +1970,8 @@ try:
                 getNumberOfAvailableUpdates()  # and count them!
 
 finally:
+    # Suppress disconnect recovery during an intentional service stop.
+    mqtt_shutdown_requested = True
     # cleanup used pins... just because we like cleaning up after us
     publishShuttingDownStatus()
     stopPeriodTimer()   # don't leave our timers running!
